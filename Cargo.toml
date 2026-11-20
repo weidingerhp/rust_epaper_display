@@ -1,0 +1,20 @@
+[package]
+name = "rust-epaper-display"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+esp-hal = { version = "=1.0.0", features = ["esp32c3", "unstable"] }
+esp-bootloader-esp-idf = { version = "=0.4.0", features = ["esp32c3"] }
+esp-println = { version = "=0.15.0", default-features = false, features = ["esp32c3", "jtag-serial", "critical-section"] }
+embedded-hal = "1.0"
+embedded-graphics = "0.8.1"
+qrcodegen-no-heap = "=1.8.1"
+
+[profile.dev]
+opt-level = "s"
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
