@@ -3,4 +3,4 @@
 set -eu
 rustup target add riscv32imc-unknown-none-elf
 cargo install espflash --version 4.5.0 --locked
-cargo build --release --locked
+cargo build --release --example esp32c3 --locked

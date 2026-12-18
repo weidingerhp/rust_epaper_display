@@ -1,13 +1,13 @@
 #![no_std]
 #![no_main]
 
-mod display;
+use rust_epaper_display as display;
 
 // Metadata required by the ESP-IDF second-stage bootloader used by espflash.
 esp_bootloader_esp_idf::esp_app_desc!();
 
 use embedded_graphics::{
-    mono_font::{MonoTextStyle, ascii::FONT_6X10},
+    mono_font::{MonoTextStyle, ascii::FONT_8X13_BOLD},
     prelude::*,
     primitives::Rectangle,
     text::Text,
@@ -23,15 +23,23 @@ use esp_hal::{
 };
 
 // Change this text without touching the display driver.
-const MESSAGE: &str = "Hallo HPW";
+const MESSAGE: &str = "Hallo\nFrom the display";
 const QR_URL: &str = "https://www.hp-weidinger.at/";
 const BACKGROUND_COLOR: display::Color = display::Color::White;
-const TEXT_COLOR: display::Color = display::Color::Black;
+const TEXT_COLOR: display::Color = display::Color::Black100;
+// Color of the automatically sized rectangle behind MESSAGE.
+const TEXT_BACKGROUND_COLOR: display::Color = display::Color::Red50;
 // Conservative SPI clock for jumper wires. This HAL rejects clocks below ~78 kHz.
 const SPI_FREQUENCY_KHZ: u32 = 100;
 
 #[esp_hal::main]
 fn main() -> ! {
+    // SAFETY: single-core startup, before peripherals/interrupt handlers are set up.
+    // No other execution context accesses the logger during registration.
+    unsafe {
+        log::set_logger_racy(&LOGGER).unwrap();
+        log::set_max_level_racy(log::LevelFilter::Info);
+    }
     let p = esp_hal::init(esp_hal::Config::default());
     let mut delay = Delay::new();
 
@@ -65,13 +73,13 @@ fn main() -> ! {
 
     // ===== DISPLAY CONTENT AND REFRESH =====
     // Landscape canvas: 212 x 104. Set the background before drawing content.
-    // Text is transparent between glyph pixels, leaving the background visible.
+    // The text gets its own filled background rectangle below.
     let mut canvas = display::Canvas::new();
     canvas.set_background(BACKGROUND_COLOR);
     let text = Text::new(
         MESSAGE,
         Point::new(8, 52),
-        MonoTextStyle::new(&FONT_6X10, TEXT_COLOR),
+        MonoTextStyle::new(&FONT_8X13_BOLD, TEXT_COLOR),
     );
     // embedded-graphics clips pixels safely; make unintended clipping visible
     // in the log rather than mistaking cut-off glyphs for a transfer problem.
@@ -82,7 +90,12 @@ fn main() -> ! {
             "WARN: text exceeds the area left of the QR code; use line breaks or shorter text"
         );
     }
-    text.draw(&mut canvas.clipped(&text_area)).unwrap();
+    display::draw_text_with_background(
+        &mut canvas.clipped(&text_area),
+        &text,
+        TEXT_BACKGROUND_COLOR,
+    )
+    .unwrap();
     // Two physical pixels per QR module; the white quiet zone is included.
     let qr_size = canvas
         .draw_qr_code(QR_URL, Point::new(130, 10), 2)
@@ -124,4 +137,17 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     loop {
         core::hint::spin_loop();
     }
+}
+
+// Keep USB logging in the hardware example; the library is board-independent.
+struct UsbLogger;
+static LOGGER: UsbLogger = UsbLogger;
+impl log::Log for UsbLogger {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        esp_println::println!("{}", record.args());
+    }
+    fn flush(&self) {}
 }

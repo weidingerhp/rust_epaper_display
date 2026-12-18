@@ -4,7 +4,37 @@ A commented Rust example showing **Hallo HPW** alongside a QR code for
 **https://www.hp-weidinger.at/**, with configurable text/background colors.
 Uses esp-hal for hardware access, embedded-hal interfaces, and embedded-graphics
 for the font and drawing. Display initialization and drawing sections are
-clearly marked in `src/main.rs` and `src/display.rs`.
+clearly marked in `examples/esp32c3.rs` and `src/lib.rs`.
+
+## Library and shades
+
+The root package is a reusable `no_std` library (`rust_epaper_display`), with no
+ESP32 dependency in its library dependencies. `examples/esp32c3.rs` contains the
+board setup and runnable demo. Add it to another project with:
+
+```toml
+[dependencies]
+rust-epaper-display = { path = "/path/to/rust_epaper_display" }
+```
+
+`Color` has nine variants: `White`, `Black25`, `Black50`, `Black75`, `Black100`,
+`Red25`, `Red50`, `Red75`, `Red100`. White is always solid.
+The percentage is pixel coverage, not calibrated optical brightness.
+Black and red shades mix their color with white.
+A fixed 2x2 ordered pattern is anchored to canvas coordinates. Shaded drawing
+replaces existing pixels rather than blending with their previous color.
+The physical panel still uses only black, red, and white; the raster is visible
+up close. For small text use solid colors; QR codes always remain solid black/white.
+
+```rust
+use rust_epaper_display::{Canvas, Color};
+let mut canvas = Canvas::new();
+canvas.set_background(Color::Black25);
+// Use Color::Red50 as the background argument of draw_text_with_background.
+```
+
+Library status logs use the `log` facade. The example installs a USB logger;
+other applications can supply their own logger or leave logging disabled.
 
 ## Hardware and wiring
 
@@ -36,7 +66,7 @@ Verified toolchain: Rust 1.94.1. Dependencies are recorded in Cargo.lock.
 ```sh
 rustup target add riscv32imc-unknown-none-elf
 cargo install espflash --version 4.5.0 --locked
-cargo run --release -- --port /dev/cu.usbmodem3101
+cargo run --release --example esp32c3 -- --port /dev/cu.usbmodem3101
 ```
 
 `cargo run` builds, flashes, and monitors. Flashing replaces existing firmware.
@@ -46,7 +76,7 @@ If download mode fails, hold BOOT, tap RST, release BOOT, then retry.
 Build without flashing:
 
 ```sh
-cargo build --release --locked
+cargo build --release --example esp32c3 --locked
 ```
 
 Monitor already-installed firmware:
@@ -81,7 +111,7 @@ The RAM/image transfer begins about three seconds after boot, including the
 two-second USB-monitor attachment delay. With persistent BUSY, the complete
 sequence takes roughly one minute rather than two. Ready stages proceed
 immediately without exhausting their budget. Timing constants are grouped near
-the top of `src/display.rs`.
+the top of `src/lib.rs`.
 
 BUSY timeouts generate warnings and do not discard the frame before upload.
 SPI and GPIO errors still abort. The final `DISPLAY` log reports readiness
@@ -91,44 +121,83 @@ Do not remove BUSY or leave it floating to bypass diagnostics.
 
 ## Change the text and maintain the code
 
-- `src/main.rs`: MESSAGE, font, position, GPIO assignments, marked initialization
+- `examples/esp32c3.rs`: MESSAGE, font, position, GPIO assignments, marked initialization
   and display sections. The landscape canvas is **212 x 104**.
-- `src/display.rs`: controller adapter, RAM window/planes, bounded waits,
+- `src/lib.rs`: controller adapter, RAM window/planes, bounded waits,
   explicit timeout reports, and regression tests.
 
-`display::Canvas` supports `display::Color::Black`, `Red`, and `White`.
-Set `BACKGROUND_COLOR`, `TEXT_COLOR`, MESSAGE, and QR_URL in `src/main.rs`.
-The example uses black text on white. Fill the background before drawing text:
+`display::Canvas` supports `display::Color::Black100`, `Red100`, and `White`.
+Set `BACKGROUND_COLOR`, `TEXT_COLOR`, `TEXT_BACKGROUND_COLOR`, MESSAGE, and QR_URL in `examples/esp32c3.rs`.
+The example uses black text in a 50% red rectangle on a white canvas. Fill the entire canvas before drawing content:
 
 ```rust
-canvas.set_background(display::Color::Black);
+canvas.set_background(display::Color::Black100);
 ```
 
 This fills the entire image and erases previous content. Each text style
 chooses its own color:
 
 ```rust
-Text::new(
+let text = Text::new(
     MESSAGE,
     Point::new(15, 40),
-    MonoTextStyle::new(&FONT_10X20, display::Color::Red),
-)
-.draw(&mut canvas)
-.unwrap();
+    MonoTextStyle::new(&FONT_10X20, display::Color::Red100),
+);
+display::draw_text_with_background(&mut canvas, &text, display::Color::White).unwrap();
 ```
 
-Use `Color::Red` for red text. `set_background` accepts Black, Red, or White.
+`draw_text_with_background` measures the text with embedded-graphics, fills its
+bounding rectangle, and then draws the text. Spaces and multiple lines are included;
+the position retains the text's baseline. It also works with `canvas.clipped(...)`.
+Use `text.draw(&mut canvas)` for transparent text without a background rectangle.
+
+Use `Color::Red100` for solid red text. All drawing APIs accept all nine variants.
 `canvas.clear(color)` provides the same full-canvas fill via DrawTarget.
 Drawing over a pixel replaces its previous color, including when switching between black and red. The example uses FONT_6X10 (basic ASCII) so the text fits beside the QR code.
 
 Hardware SPI currently runs at a conservative **100 kHz**, mode 0, MSB first,
 for the jumper-wire connection. After flashing this version, the user confirmed
 that "Hallo Hans-Peter!" was cleanly readable without the reported artifacts.
-Set `SPI_FREQUENCY_KHZ` in `src/main.rs` to change the clock. The HAL rejects
+Set `SPI_FREQUENCY_KHZ` in `examples/esp32c3.rs` to change the clock. The HAL rejects
 frequencies below approximately 78 kHz. The successful 100-kHz test does not
 by itself prove the exact electrical cause of the earlier artifacts. Text length does not change the two 2756-byte frame sizes.
 Text outside the 212 x 104 canvas is clipped and produces a console warning;
 use explicit line breaks or a smaller font for longer text.
+
+## Shapes example and drawing API
+
+Flash and monitor the second example, showing all five shapes and text:
+
+```sh
+cargo run --release --example shapes -- --port /dev/cu.usbmodem3101
+```
+
+All coordinates, sizes, diameters and line thicknesses are in pixels.
+Rectangle and circle outlines are drawn **inside** their bounding boxes;
+lines are centered on their endpoints. Zero thickness draws nothing.
+Shapes outside the canvas are clipped. All colors and shades are supported.
+Circle position means the **top-left of its bounding box**, not its center.
+
+```rust
+canvas.draw_rectangle(Point::new(4, 22), Size::new(42, 30), 3, Color::Black100);
+canvas.draw_filled_rectangle(Point::new(56, 22), Size::new(42, 30), Color::Red50);
+canvas.draw_circle(Point::new(112, 22), 30, 3, Color::Red100);
+canvas.draw_filled_circle(Point::new(164, 22), 30, Color::Black50);
+canvas.draw_line(Point::new(6, 65), Point::new(96, 65), 3, Color::Red75);
+```
+
+## Portrait LCARS example
+
+`examples/lcars.rs` simulates a LCARS-inspired **Lights** panel in portrait
+(**104 x 212**), with rounded **On**, **Off**, **Up**, and **Down** buttons,
+segmented red rails and a black background. This is a static display simulation;
+no touch or button input is connected. A local `DrawTarget` adapter rotates
+portrait coordinates into the existing canvas without a second framebuffer.
+The other examples keep their landscape orientation.
+
+```sh
+cargo run --release --example lcars -- --port /dev/cu.usbmodem3101
+```
 
 ## QR code
 
@@ -148,8 +217,8 @@ An independent QR decoder verifies the actual native framebuffer in host tests.
 
 ```sh
 cargo fmt --check
-cargo clippy --release --locked -- -D warnings
-cargo test --manifest-path tests/driver/Cargo.toml --target aarch64-apple-darwin
+cargo clippy --release --examples --locked -- -D warnings
+cargo test --lib --target aarch64-apple-darwin --locked
 ```
 
 The host tests compile the actual adapter source and verify text rendering,

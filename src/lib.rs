@@ -3,15 +3,19 @@
 //! BUSY is active LOW. 0x12 is DISPLAY REFRESH, NOT a software reset.
 //! The seven-pin Heltec board does not expose hardware RESET; power-cycle
 //! the display to recover from deep sleep. This driver never enters deep sleep.
-#[cfg(target_os = "none")]
-use esp_println::println as trace;
-#[cfg(not(target_os = "none"))]
-use std::println as trace;
+#![no_std]
+
+#[cfg(test)]
+extern crate std;
+
+use log::info as trace;
 
 use embedded_graphics::{
-    pixelcolor::raw::RawU2,
+    mono_font::MonoTextStyle,
+    pixelcolor::raw::RawU4,
     prelude::*,
-    primitives::{PrimitiveStyle, Rectangle},
+    primitives::{Circle, Line, PrimitiveStyle, PrimitiveStyleBuilder, Rectangle, StrokeAlignment},
+    text::Text,
 };
 use embedded_hal::{
     delay::DelayNs,
@@ -32,26 +36,61 @@ const POWER_ON_TIMEOUT_MS: u32 = 1_000;
 const REFRESH_TIMEOUT_MS: u32 = 60_000;
 const POWER_OFF_TIMEOUT_MS: u32 = 1_000;
 
-/// The three physical panel colors; each pixel belongs to at most one plane.
+/// Fill the text's measured bounding rectangle, then draw its glyphs.
+/// Includes spaces and multiple lines. Position uses the Text's chosen baseline.
+/// Both operations respect the target's clipping region. Returns the full bounds.
+pub fn draw_text_with_background<D: DrawTarget<Color = Color>>(
+    target: &mut D,
+    text: &Text<'_, MonoTextStyle<'_, Color>>,
+    background: Color,
+) -> Result<Rectangle, D::Error> {
+    let bounds = text.bounding_box();
+    bounds
+        .into_styled(PrimitiveStyle::with_fill(background))
+        .draw(target)?;
+    text.draw(target)?;
+    Ok(bounds)
+}
+
+/// Four coverage levels for black/red, mixed with white using ordered dithering.
+/// White is always solid. Pixels never overlap planes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "The example selects two colors; all three remain part of the drawing API."
-)]
 pub enum Color {
     White,
-    Black,
-    Red,
+    Black25,
+    Black50,
+    Black75,
+    Black100,
+    Red25,
+    Red50,
+    Red75,
+    Red100,
 }
 impl PixelColor for Color {
-    type Raw = RawU2;
+    type Raw = RawU4;
 }
 impl Color {
+    /// Ordered 2x2 dithering anchored to canvas coordinates, independent of shape.
+    /// Black/red are mixed with white; white remains solid.
+    const fn physical(self, x: usize, y: usize) -> Self {
+        let (pigment, base, coverage) = match self {
+            Self::Black25 => (Self::Black100, Self::White, 1),
+            Self::Black50 => (Self::Black100, Self::White, 2),
+            Self::Black75 => (Self::Black100, Self::White, 3),
+            Self::Red25 => (Self::Red100, Self::White, 1),
+            Self::Red50 => (Self::Red100, Self::White, 2),
+            Self::Red75 => (Self::Red100, Self::White, 3),
+            solid => return solid,
+        };
+        let threshold = [[0, 2], [3, 1]][y % 2][x % 2];
+        if threshold < coverage { pigment } else { base }
+    }
+
     const fn plane_bytes(self) -> (u8, u8) {
         match self {
-            Self::White => (0xFF, 0xFF),
-            Self::Black => (0x00, 0xFF),
-            Self::Red => (0xFF, 0x00),
+            Self::Black100 => (0x00, 0xFF),
+            Self::Red100 => (0xFF, 0x00),
+            _ => (0xFF, 0xFF),
         }
     }
 }
@@ -66,6 +105,11 @@ pub struct Canvas {
     black: [u8; BUFFER_SIZE],
     red: [u8; BUFFER_SIZE],
 }
+impl Default for Canvas {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Canvas {
     pub fn new() -> Self {
         let (black, red) = Color::White.plane_bytes();
@@ -73,6 +117,73 @@ impl Canvas {
             black: [black; BUFFER_SIZE],
             red: [red; BUFFER_SIZE],
         }
+    }
+
+    /// Rectangle outline, with the entire stroke inside the supplied bounds.
+    /// A zero line thickness draws nothing. Coordinates and sizes are in pixels.
+    pub fn draw_rectangle(
+        &mut self,
+        top_left: Point,
+        size: Size,
+        line_thickness: u32,
+        line_color: Color,
+    ) {
+        Rectangle::new(top_left, size)
+            .into_styled(
+                PrimitiveStyleBuilder::new()
+                    .stroke_color(line_color)
+                    .stroke_width(line_thickness)
+                    .stroke_alignment(StrokeAlignment::Inside)
+                    .build(),
+            )
+            .draw(self)
+            .unwrap();
+    }
+
+    /// Filled rectangle without an outline. Drawing outside the canvas is clipped.
+    pub fn draw_filled_rectangle(&mut self, top_left: Point, size: Size, color: Color) {
+        Rectangle::new(top_left, size)
+            .into_styled(PrimitiveStyle::with_fill(color))
+            .draw(self)
+            .unwrap();
+    }
+
+    /// Circle outline inside a diameter-by-diameter box at top_left.
+    /// Diameter and thickness are in pixels; zero thickness draws nothing.
+    pub fn draw_circle(
+        &mut self,
+        top_left: Point,
+        diameter: u32,
+        line_thickness: u32,
+        line_color: Color,
+    ) {
+        Circle::new(top_left, diameter)
+            .into_styled(
+                PrimitiveStyleBuilder::new()
+                    .stroke_color(line_color)
+                    .stroke_width(line_thickness)
+                    .stroke_alignment(StrokeAlignment::Inside)
+                    .build(),
+            )
+            .draw(self)
+            .unwrap();
+    }
+
+    /// Filled circle inside a diameter-by-diameter box at top_left, no outline.
+    pub fn draw_filled_circle(&mut self, top_left: Point, diameter: u32, color: Color) {
+        Circle::new(top_left, diameter)
+            .into_styled(PrimitiveStyle::with_fill(color))
+            .draw(self)
+            .unwrap();
+    }
+
+    /// Line between endpoints, with its stroke centered on the line.
+    /// Thickness is in pixels; zero thickness draws nothing.
+    pub fn draw_line(&mut self, start: Point, end: Point, line_thickness: u32, line_color: Color) {
+        Line::new(start, end)
+            .into_styled(PrimitiveStyle::with_stroke(line_color, line_thickness))
+            .draw(self)
+            .unwrap();
     }
 
     /// Draw a black/white QR code including its four-module white quiet zone.
@@ -119,7 +230,7 @@ impl Canvas {
                     let point =
                         origin + Point::new((x + QUIET) * scale as i32, (y + QUIET) * scale as i32);
                     Rectangle::new(point, Size::new(scale, scale))
-                        .into_styled(PrimitiveStyle::with_fill(Color::Black))
+                        .into_styled(PrimitiveStyle::with_fill(Color::Black100))
                         .draw(self)
                         .unwrap();
                 }
@@ -131,9 +242,13 @@ impl Canvas {
     /// Fill the entire canvas with a background color, erasing previous content.
     /// Call before drawing text; glyphs replace the background only where drawn.
     pub fn set_background(&mut self, color: Color) {
-        let (black, red) = color.plane_bytes();
-        self.black.fill(black);
-        self.red.fill(red);
+        // Use the same coordinates as draw_iter so adjacent shapes share a pattern.
+        self.draw_iter(
+            (0..HEIGHT).flat_map(|x| {
+                (0..WIDTH).map(move |y| Pixel(Point::new(x as i32, y as i32), color))
+            }),
+        )
+        .unwrap();
     }
 }
 impl OriginDimensions for Canvas {
@@ -167,10 +282,10 @@ impl DrawTarget for Canvas {
             // erases a previous color at this position. Zero means pigment.
             self.black[index] |= mask;
             self.red[index] |= mask;
-            match color {
-                Color::Black => self.black[index] &= !mask,
-                Color::Red => self.red[index] &= !mask,
-                Color::White => {}
+            match color.physical(p.x as usize, p.y as usize) {
+                Color::Black100 => self.black[index] &= !mask,
+                Color::Red100 => self.red[index] &= !mask,
+                _ => {}
             }
         }
         Ok(())
@@ -364,6 +479,8 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         rc::Rc,
+        vec,
+        vec::Vec,
     };
 
     type Transfers = Rc<RefCell<Vec<(bool, Vec<u8>)>>>;
@@ -440,13 +557,148 @@ mod tests {
         }
     }
 
+    fn pixel_color(canvas: &Canvas, x: usize, y: usize) -> Color {
+        let index = x * ROW_BYTES + (WIDTH - 1 - y) / 8;
+        let mask = 0x80 >> ((WIDTH - 1 - y) % 8);
+        if canvas.black[index] & mask == 0 {
+            Color::Black100
+        } else if canvas.red[index] & mask == 0 {
+            Color::Red100
+        } else {
+            Color::White
+        }
+    }
+
+    #[test]
+    fn shape_outlines_leave_interiors_unchanged_and_respect_thickness() {
+        let mut canvas = Canvas::new();
+        canvas.draw_rectangle(Point::new(10, 10), Size::new(20, 20), 3, Color::Red100);
+        assert_eq!(pixel_color(&canvas, 9, 15), Color::White);
+        assert_eq!(pixel_color(&canvas, 10, 15), Color::Red100);
+        assert_eq!(pixel_color(&canvas, 12, 15), Color::Red100);
+        assert_eq!(pixel_color(&canvas, 13, 15), Color::White);
+        assert_eq!(pixel_color(&canvas, 29, 15), Color::Red100);
+        assert_eq!(pixel_color(&canvas, 30, 15), Color::White);
+        canvas.draw_circle(Point::new(40, 10), 21, 2, Color::Black100);
+        assert_eq!(pixel_color(&canvas, 50, 20), Color::White);
+        assert_eq!(pixel_color(&canvas, 50, 10), Color::Black100);
+        assert_eq!(pixel_color(&canvas, 50, 9), Color::White);
+        canvas.draw_line(Point::new(10, 50), Point::new(30, 50), 3, Color::Black100);
+        for y in 49..=51 {
+            assert_eq!(pixel_color(&canvas, 20, y), Color::Black100);
+        }
+        assert_eq!(pixel_color(&canvas, 20, 48), Color::White);
+        assert_eq!(pixel_color(&canvas, 20, 52), Color::White);
+    }
+
+    #[test]
+    fn filled_shapes_overwrite_pigments_and_clip_at_canvas_edge() {
+        let mut canvas = Canvas::new();
+        canvas.set_background(Color::Red100);
+        canvas.draw_filled_rectangle(Point::new(-2, -2), Size::new(5, 5), Color::Black100);
+        assert_eq!(pixel_color(&canvas, 0, 0), Color::Black100);
+        assert_eq!(pixel_color(&canvas, 2, 2), Color::Black100);
+        assert_eq!(pixel_color(&canvas, 3, 2), Color::Red100);
+        canvas.draw_filled_circle(Point::new(200, 92), 21, Color::White);
+        assert_eq!(pixel_color(&canvas, 210, 102), Color::White);
+        assert_eq!(pixel_color(&canvas, 200, 92), Color::Red100);
+        assert!(
+            canvas
+                .black
+                .iter()
+                .zip(&canvas.red)
+                .all(|(b, r)| b | r == 0xFF)
+        );
+    }
+
+    #[test]
+    fn zero_thickness_and_empty_shapes_draw_nothing() {
+        let mut canvas = Canvas::new();
+        canvas.draw_rectangle(Point::new(5, 5), Size::new(20, 20), 0, Color::Red100);
+        canvas.draw_circle(Point::new(5, 5), 20, 0, Color::Red100);
+        canvas.draw_line(Point::new(5, 5), Point::new(20, 20), 0, Color::Red100);
+        canvas.draw_filled_rectangle(Point::new(5, 5), Size::zero(), Color::Red100);
+        canvas.draw_filled_circle(Point::new(5, 5), 0, Color::Red100);
+        assert!(canvas.black.iter().chain(&canvas.red).all(|b| *b == 0xFF));
+    }
+
+    #[test]
+    fn all_shades_have_exact_coverage_and_replace_previous_pixels() {
+        let groups = [
+            (
+                [
+                    Color::Black25,
+                    Color::Black50,
+                    Color::Black75,
+                    Color::Black100,
+                ],
+                false,
+            ),
+            (
+                [Color::Red25, Color::Red50, Color::Red75, Color::Red100],
+                true,
+            ),
+        ];
+        for (shades, red) in groups {
+            for (index, shade) in shades.into_iter().enumerate() {
+                let mut filled = Canvas::new();
+                filled.set_background(Color::Red100);
+                filled.clear(shade).unwrap();
+                let coverage = BUFFER_SIZE * 8 * (index + 1) / 4;
+                let black_pixels: usize =
+                    filled.black.iter().map(|b| b.count_zeros() as usize).sum();
+                let red_pixels: usize = filled.red.iter().map(|b| b.count_zeros() as usize).sum();
+                assert_eq!(red_pixels, if red { coverage } else { 0 });
+                assert_eq!(black_pixels, if red { 0 } else { coverage });
+                let mut drawn = Canvas::new();
+                Rectangle::new(Point::zero(), drawn.size())
+                    .into_styled(PrimitiveStyle::with_fill(shade))
+                    .draw(&mut drawn)
+                    .unwrap();
+                assert_eq!(filled.black, drawn.black);
+                assert_eq!(filled.red, drawn.red);
+                assert!(
+                    filled
+                        .black
+                        .iter()
+                        .zip(&filled.red)
+                        .all(|(b, r)| b | r == 0xFF)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn text_background_covers_multiline_bounds_and_preserves_surroundings() {
+        let mut canvas = Canvas::new();
+        let mut glyphs = Canvas::new();
+        let text = Text::new(
+            "Hi HPW\nRust!",
+            Point::new(8, 30),
+            MonoTextStyle::new(&FONT_10X20, Color::Black100),
+        );
+        text.draw(&mut glyphs).unwrap();
+        let bounds = draw_text_with_background(&mut canvas, &text, Color::Red100).unwrap();
+        assert_eq!(bounds, text.bounding_box());
+        for x in 0..HEIGHT {
+            for y in 0..WIDTH {
+                let index = x * ROW_BYTES + (WIDTH - 1 - y) / 8;
+                let mask = 0x80 >> ((WIDTH - 1 - y) % 8);
+                let is_glyph = glyphs.black[index] & mask == 0;
+                let inside = bounds.contains(Point::new(x as i32, y as i32));
+                assert_eq!(canvas.black[index] & mask == 0, is_glyph);
+                assert_eq!(canvas.red[index] & mask == 0, inside && !is_glyph);
+            }
+        }
+    }
+
     #[test]
     fn text_contains_red_pixels_within_landscape_frame() {
         let mut canvas = Canvas::new();
         Text::new(
             "Hello, Rust!",
             Point::new(15, 60),
-            MonoTextStyle::new(&FONT_10X20, Color::Red),
+            MonoTextStyle::new(&FONT_10X20, Color::Red100),
         )
         .draw(&mut canvas)
         .unwrap();
@@ -462,7 +714,7 @@ mod tests {
         Text::new(
             "Hello, Rust!",
             Point::new(15, 60),
-            MonoTextStyle::new(&FONT_10X20, Color::Black),
+            MonoTextStyle::new(&FONT_10X20, Color::Black100),
         )
         .draw(&mut canvas)
         .unwrap();
@@ -477,8 +729,8 @@ mod tests {
     fn background_fills_both_planes_and_erases_previous_content() {
         let mut canvas = Canvas::new();
         for (color, black, red) in [
-            (Color::Black, 0x00, 0xFF),
-            (Color::Red, 0xFF, 0x00),
+            (Color::Black100, 0x00, 0xFF),
+            (Color::Red100, 0xFF, 0x00),
             (Color::White, 0xFF, 0xFF),
         ] {
             canvas.set_background(color);
@@ -487,8 +739,8 @@ mod tests {
             // Add a different pigment so the next fill must erase it.
             canvas
                 .draw_iter([
-                    Pixel(Point::new(0, 0), Color::Black),
-                    Pixel(Point::new(1, 0), Color::Red),
+                    Pixel(Point::new(0, 0), Color::Black100),
+                    Pixel(Point::new(1, 0), Color::Red100),
                 ])
                 .unwrap();
         }
@@ -505,11 +757,11 @@ mod tests {
     #[test]
     fn red_text_replaces_black_background_only_in_glyphs() {
         let mut canvas = Canvas::new();
-        canvas.set_background(Color::Black);
+        canvas.set_background(Color::Black100);
         Text::new(
             "Hello, Rust!",
             Point::new(15, 60),
-            MonoTextStyle::new(&FONT_10X20, Color::Red),
+            MonoTextStyle::new(&FONT_10X20, Color::Red100),
         )
         .draw(&mut canvas)
         .unwrap();
@@ -526,11 +778,11 @@ mod tests {
     #[test]
     fn long_text_clips_without_changing_pixels_outside_its_rows() {
         let mut canvas = Canvas::new();
-        canvas.set_background(Color::Black);
+        canvas.set_background(Color::Black100);
         Text::new(
             "Hallo Hans-Peter! Dieser Text passt nicht auf eine Zeile.",
             Point::new(10, 60),
-            MonoTextStyle::new(&FONT_10X20, Color::Red),
+            MonoTextStyle::new(&FONT_10X20, Color::Red100),
         )
         .draw(&mut canvas)
         .unwrap();
@@ -554,7 +806,7 @@ mod tests {
     fn displayed_qr_decodes_to_the_exact_url() {
         const URL: &str = "https://www.hp-weidinger.at/";
         let mut canvas = Canvas::new();
-        canvas.set_background(Color::Black);
+        canvas.set_background(Color::Black100);
         let size = canvas.draw_qr_code(URL, Point::new(130, 10), 2).unwrap();
         assert!(size.width <= 82 && size.height <= 94);
         // Decode the native portrait framebuffer, including the driver's rotation,
@@ -579,7 +831,7 @@ mod tests {
     #[test]
     fn qr_quiet_zone_is_white_even_on_a_red_background() {
         let mut canvas = Canvas::new();
-        canvas.set_background(Color::Red);
+        canvas.set_background(Color::Red100);
         let origin = Point::new(130, 10);
         let size = canvas
             .draw_qr_code("https://www.hp-weidinger.at/", origin, 2)
@@ -624,10 +876,15 @@ mod tests {
     fn overwriting_colors_clears_the_previous_pigment() {
         let mut canvas = Canvas::new();
         let point = Point::new(0, 0);
-        for color in [Color::Black, Color::Red, Color::Black, Color::White] {
+        for color in [
+            Color::Black100,
+            Color::Red100,
+            Color::Black100,
+            Color::White,
+        ] {
             canvas.draw_iter([Pixel(point, color)]).unwrap();
-            assert_eq!(canvas.black[12] & 1 == 0, color == Color::Black);
-            assert_eq!(canvas.red[12] & 1 == 0, color == Color::Red);
+            assert_eq!(canvas.black[12] & 1 == 0, color == Color::Black100);
+            assert_eq!(canvas.red[12] & 1 == 0, color == Color::Red100);
         }
         assert!(
             canvas
@@ -643,10 +900,10 @@ mod tests {
         let mut canvas = Canvas::new();
         canvas
             .draw_iter([
-                Pixel(Point::new(0, 0), Color::Red),
-                Pixel(Point::new(-1, 0), Color::Red),
-                Pixel(Point::new(212, 0), Color::Red),
-                Pixel(Point::new(0, 104), Color::Red),
+                Pixel(Point::new(0, 0), Color::Red100),
+                Pixel(Point::new(-1, 0), Color::Red100),
+                Pixel(Point::new(212, 0), Color::Red100),
+                Pixel(Point::new(0, 104), Color::Red100),
             ])
             .unwrap();
         assert_eq!(canvas.red[12], 0xFE); // Native x=103, y=0.
@@ -674,8 +931,8 @@ mod tests {
         let mut canvas = Canvas::new();
         canvas
             .draw_iter([
-                Pixel(Point::new(0, 0), Color::Red),
-                Pixel(Point::new(1, 0), Color::Black),
+                Pixel(Point::new(0, 0), Color::Red100),
+                Pixel(Point::new(1, 0), Color::Black100),
             ])
             .unwrap();
         let report = panel.show(&canvas, &mut delay).unwrap();

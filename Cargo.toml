@@ -5,12 +5,23 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
-esp-hal = { version = "=1.0.0", features = ["esp32c3", "unstable"] }
-esp-bootloader-esp-idf = { version = "=0.4.0", features = ["esp32c3"] }
-esp-println = { version = "=0.15.0", default-features = false, features = ["esp32c3", "jtag-serial", "critical-section"] }
 embedded-hal = "1.0"
 embedded-graphics = "0.8.1"
 qrcodegen-no-heap = "=1.8.1"
+
+log = { version = "0.4", default-features = false }
+
+[target.'cfg(not(target_os = "none"))'.dev-dependencies]
+quircs = "=0.10.3"
+
+[target.'cfg(target_os = "none")'.dev-dependencies]
+esp-hal = { version = "=1.0.0", features = ["esp32c3", "unstable"] }
+esp-bootloader-esp-idf = { version = "=0.4.0", features = ["esp32c3"] }
+esp-println = { version = "=0.15.0", default-features = false, features = ["esp32c3", "jtag-serial", "critical-section"] }
+
+[[example]]
+name = "esp32c3"
+path = "examples/esp32c3.rs"
 
 [profile.dev]
 opt-level = "s"

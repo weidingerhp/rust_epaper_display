@@ -1,2 +1,4 @@
 /target/
-/tests/driver/target/
+/tests/
+
+/Cargo.lock
